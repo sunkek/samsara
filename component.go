@@ -26,6 +26,7 @@ const (
 	TierAuxiliary
 )
 
+// String returns the tier's name: "critical", "significant" or "auxiliary".
 func (t Tier) String() string {
 	switch t {
 	case TierCritical:

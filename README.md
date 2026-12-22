@@ -14,6 +14,44 @@ The name comes from the concept of cyclical existence: components fail, are rest
 go get github.com/sunkek/samsara
 ```
 
+In short: ordered startup with dependencies, readiness gating, health checks with
+restart policies, per-component failure tiers, Kubernetes `/livez` and `/readyz`
+endpoints, and graceful shutdown in reverse order. Standard library only.
+
+---
+
+## Why samsara
+
+Most Go services start with `errgroup` or `oklog/run` in `main.go`, and that is
+enough until the first dependency flaps in production. samsara covers what those
+leave to you:
+
+| | `errgroup` / `oklog/run` | `uber-go/fx` | `thejerf/suture` | samsara |
+|---|---|---|---|---|
+| Start order | none | dependency graph from DI | none | registration order plus named dependencies |
+| Wait until a dependency can serve | no | `OnStart` hooks run in order | no | `ready()` callback with a start timeout |
+| Restarts | no | no | yes, with backoff | per-component restart policies |
+| Health checks | no | no | no | polled, with thresholds and jitter |
+| Failure tiers (shut down / not ready / log only) | no | no | no | yes |
+| Kubernetes `/livez` and `/readyz` | no | no | no | built in |
+
+This is how the libraries compared when this section was written; corrections are welcome.
+
+Choose samsara when you want those guarantees without a dependency injection
+framework, and when you would rather register components explicitly than wire
+them through reflection.
+
+---
+
+## Ecosystem
+
+- [samsara-components](https://github.com/sunkek/samsara-components): ready-made
+  components for PostgreSQL, SQLite, Redis, RabbitMQ, S3, gRPC, Fiber and Prometheus.
+- [samsara-template](https://github.com/sunkek/samsara-template): a Go + React
+  service scaffold built on samsara, with a full vertical slice.
+- [mishap](https://github.com/sunkek/mishap): typed error codes for Go, used by
+  samsara-template.
+
 ---
 
 ## Core concept
