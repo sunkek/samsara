@@ -16,6 +16,10 @@ samsara uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the database was still connecting. Probes that relied on a 200 during startup
   now see 503 until startup completes, as the README already documented.
 
+### Documentation
+- A package overview for pkg.go.dev, a "Why samsara" comparison and an
+  Ecosystem section in the README.
+
 ### Removed
 - `explanation.md`. Its package-specific invariants now live in `AGENTS.md`
   and the code comments.
