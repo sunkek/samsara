@@ -14,6 +14,6 @@
 // function to OS signals.
 //
 // The package uses only the standard library. Ready-made components for
-// PostgreSQL, SQLite, Redis, RabbitMQ, S3, gRPC, Fiber and Prometheus live in the
-// separate module github.com/sunkek/samsara-components.
+// PostgreSQL, SQLite, Redis, RabbitMQ, S3, gRPC, Fiber and Prometheus are
+// separate modules in the github.com/sunkek/samsara-components repository.
 package samsara
