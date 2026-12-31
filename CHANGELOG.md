@@ -9,6 +9,30 @@ samsara uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+- When a component failed to start, components that were already running were
+  taken for crashed as they stopped, and restarted according to their restart
+  policy. They are now simply stopped, and `Run` waits for them to finish.
+- A `Start` that returned `nil` without calling `ready()` was treated as running
+  for the rest of the process's life. It is now a failed start.
+- After a start timeout the timed-out `Start` kept running beside the next
+  attempt, and outlived `Run` once retries ran out. It is now cancelled, stopped
+  and waited for (up to the stop timeout) first.
+- A `TierAuxiliary` component that failed to start shut the application down.
+  It is now left out and the application continues, as documented. A component
+  that depends on it fails to start, handled by that component's own tier.
+- A shutdown that arrived during a `Health` probe or a failing start could be
+  reported as a component failure: `OnUnhealthy` and `OnFailed` fired and
+  `Supervisor.Run` returned an error.
+- With `WithParallelStartStop`, a shutdown during startup hung if a component's
+  `Start` was waiting for `Stop` instead of watching its context.
+- `OnFailed` fired twice when a restarted component failed to start.
+- `HealthServer` could not serve again after being restarted.
+
+### Changed
+- `/livez` returns 503 while the supervisor is shutting down because a component
+  failed to start, as it already did for failures after startup.
+
 ---
 
 ## [0.7.1] — 2026-12-27

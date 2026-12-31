@@ -81,7 +81,8 @@ This section is the authoritative specification. Read it before implementing a c
 - `ready()` is safe to call multiple times (idempotent internally), but should only be called once semantically.
 - If `ctx` is cancelled (clean shutdown), return `nil`.
 - Return a **non-nil error only on abnormal failure** — not on clean context cancellation.
-- If `ready()` is never called, the supervisor waits up to `startTimeout` (default 15s) and treats the attempt as a failure.
+- If `ready()` is never called, the supervisor waits up to `startTimeout` (default 15s) and treats the attempt as a failure. It then cancels that attempt's `ctx`, calls `Stop`, and waits for `Start` to return before trying again.
+- Returning before `ready()` is a failed start, even with a `nil` error.
 
 ### `Stop(ctx)`
 
@@ -99,6 +100,7 @@ If `Start` spawns background goroutines, they must exit when `ctx` is cancelled 
 |---|---|---|
 | Clean shutdown (signal / `Shutdown()`) | `nil` | Yes |
 | Component failure | non-nil error | No (already exited) |
+| Start timeout | `nil` | Yes, before the next attempt or giving up |
 | Restart due to health failure | `nil` (Stop unblocks it) | Yes, before restart |
 
 ---
@@ -196,7 +198,7 @@ Tiers define how a component's health affects the rest of the application.
 
 **Use `TierSignificant`** for components that degrade — but don't break — your service (e.g. a cache, a metrics sink). The app keeps running and the load balancer is informed via `/readyz`.
 
-**Use `TierAuxiliary`** for components whose failure is entirely non-blocking (e.g. an audit log sink, a tracing exporter).
+**Use `TierAuxiliary`** for components whose failure is entirely non-blocking (e.g. an audit log sink, a tracing exporter). This includes failing to start. A component that declares a dependency on it cannot start either, and that failure is handled by the dependent's own tier.
 
 ### Failure model
 
