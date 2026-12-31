@@ -2,8 +2,10 @@ package samsara
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/rand/v2"
+	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -335,18 +337,41 @@ func (s *Supervisor) runSequential(ctx context.Context, cancel context.CancelCau
 	// sender has exited; a send on a closed channel would panic.
 	criticalErrCh := make(chan error, len(ordered))
 	var wg sync.WaitGroup
+	missing := make(map[string]bool) // auxiliary components that never started
+
+	// fail handles a permanent start failure. It returns nil if the rest can go
+	// on without mc, and otherwise stops everything already running.
+	fail := func(mc *managedComponent, err error) error {
+		err = s.startFailed(mc, err, cancel)
+		if err == nil {
+			missing[mc.component.Name()] = true
+			return nil
+		}
+		// startFailed has cancelled ctx, so the components being stopped here
+		// are not mistaken for crashed ones and restarted.
+		s.beginShutdown()
+		s.stopAll(started)
+		wg.Wait()
+		return err
+	}
 
 	for _, mc := range ordered {
+		if err := s.missingDependency(mc, func(dep string) bool { return missing[dep] }); err != nil {
+			if err := fail(mc, err); err != nil {
+				return err
+			}
+			continue
+		}
+
 		readyCh, startErrCh := s.launch(ctx, cancel, mc, criticalErrCh, &wg)
 
 		select {
 		case err := <-readyCh:
 			if err != nil {
-				// Component failed to start permanently. Stop everything
-				// already running and return the error.
-				s.stopAll(started)
-				<-startErrCh
-				return err
+				if err := fail(mc, err); err != nil {
+					return err
+				}
+				continue
 			}
 			// Component is running — register it for cleanup on shutdown.
 			started = append(started, mc)
@@ -404,16 +429,22 @@ func (s *Supervisor) runSequential(ctx context.Context, cancel context.CancelCau
 func (s *Supervisor) runParallel(ctx context.Context, cancel context.CancelCauseFunc, ordered []*managedComponent) error {
 	criticalErrCh := make(chan error, len(ordered))
 
-	// One ready channel per component, closed when that component has signalled
-	// ready(). Built once before any goroutine starts so reads need no lock.
-	readyChs := make(map[string]chan struct{}, len(ordered))
+	// One entry per component, its channel closed once the component's start is
+	// settled: it signalled ready(), or it is auxiliary and failed. Built once
+	// before any goroutine starts so map reads need no lock; missing is written
+	// before the close and read only after it.
+	type outcome struct {
+		settled chan struct{}
+		missing bool
+	}
+	outcomes := make(map[string]*outcome, len(ordered))
 	for _, mc := range ordered {
-		readyChs[mc.component.Name()] = make(chan struct{})
+		outcomes[mc.component.Name()] = &outcome{settled: make(chan struct{})}
 	}
 
 	var (
 		lifeWg    sync.WaitGroup // tracks each component's full lifetime goroutine
-		startWg   sync.WaitGroup // tracks completion of the startup phase only
+		startWg   sync.WaitGroup // tracks who is still to be registered in started
 		startedMu sync.Mutex
 		started   = make([]*managedComponent, 0, len(ordered))
 	)
@@ -426,10 +457,19 @@ func (s *Supervisor) runParallel(ctx context.Context, cancel context.CancelCause
 		go func() {
 			defer lifeWg.Done()
 
+			fail := func(err error) {
+				if err := s.startFailed(mc, err, cancel); err != nil {
+					criticalErrCh <- err
+					return
+				}
+				outcomes[name].missing = true
+				close(outcomes[name].settled)
+			}
+
 			// Wait for every dependency to become ready, or abort on shutdown.
 			for _, dep := range mc.deps {
 				select {
-				case <-readyChs[dep]:
+				case <-outcomes[dep].settled:
 				case <-ctx.Done():
 					startWg.Done()
 					return
@@ -440,22 +480,30 @@ func (s *Supervisor) runParallel(ctx context.Context, cancel context.CancelCause
 				return
 			}
 
-			startExit, err := s.startOne(ctx, mc)
-			if err != nil {
-				criticalErrCh <- err
-				cancel(err)
+			if err := s.missingDependency(mc, func(dep string) bool { return outcomes[dep].missing }); err != nil {
 				startWg.Done()
+				fail(err)
 				return
 			}
-			// startOne returned nil: either the component signalled ready, or ctx
-			// was cancelled mid-start. In both cases its Start goroutine is live
-			// and must be stopped, so register it (Stop is idempotent). This
-			// mirrors the sequential path, which also adds in-flight components.
+
+			// Register before starting: a shutdown that arrives mid-start must
+			// call Stop to unblock a Start that does not watch ctx. This mirrors
+			// the sequential path, which also stops in-flight components.
 			startedMu.Lock()
 			started = append(started, mc)
 			startedMu.Unlock()
-			close(readyChs[name]) // unblock dependents
 			startWg.Done()
+
+			startExit, err := s.startOne(ctx, mc)
+			if err != nil {
+				// It never ran, so there is nothing to stop.
+				startedMu.Lock()
+				started = slices.DeleteFunc(started, func(o *managedComponent) bool { return o == mc })
+				startedMu.Unlock()
+				fail(err)
+				return
+			}
+			close(outcomes[name].settled) // unblock dependents
 
 			if err := s.manage(ctx, mc, cancel, startExit); err != nil {
 				criticalErrCh <- err
@@ -467,9 +515,12 @@ func (s *Supervisor) runParallel(ctx context.Context, cancel context.CancelCause
 	<-ctx.Done()
 	s.beginShutdown()
 
-	// Let the startup phase settle so the started set is stable before we stop.
+	// Once every goroutine has registered or given up, nothing joins the set.
 	startWg.Wait()
-	s.stopAllParallel(started)
+	startedMu.Lock()
+	toStop := slices.Clone(started)
+	startedMu.Unlock()
+	s.stopAllParallel(toStop)
 	lifeWg.Wait()
 	close(criticalErrCh)
 
@@ -600,7 +651,13 @@ func (s *Supervisor) startOne(ctx context.Context, mc *managedComponent) (<-chan
 		// startExit is buffered so the Start goroutine can always send without
 		// blocking once startOne has returned.
 		startExit := make(chan error, 1)
-		go func() { startExit <- mc.component.Start(ctx, ready) }()
+		// Each attempt has its own context, so a timed-out one can be ended
+		// before the next begins.
+		attemptCtx, cancelAttempt := context.WithCancel(ctx)
+		go func() {
+			defer cancelAttempt()
+			startExit <- mc.component.Start(attemptCtx, ready)
+		}()
 
 		// Wait for ready(), a start failure, timeout, or shutdown.
 		timer := time.NewTimer(s.startTimeout)
@@ -623,6 +680,9 @@ func (s *Supervisor) startOne(ctx context.Context, mc *managedComponent) (<-chan
 			default:
 				// Start returned before calling ready() — treat as failure.
 				startErr = err
+				if startErr == nil {
+					startErr = errors.New("Start returned before calling ready()")
+				}
 			}
 		case <-ctx.Done():
 			timer.Stop()
@@ -633,6 +693,8 @@ func (s *Supervisor) startOne(ctx context.Context, mc *managedComponent) (<-chan
 			return nil, nil
 		case <-timer.C:
 			startErr = fmt.Errorf("component did not call ready() within %s", s.startTimeout)
+			cancelAttempt()
+			s.endAttempt(mc, startExit)
 		}
 
 		if startErr == nil {
@@ -642,6 +704,11 @@ func (s *Supervisor) startOne(ctx context.Context, mc *managedComponent) (<-chan
 			s.metrics.ComponentStarted(name, attempt)
 			s.hooks.fireReady(name)
 			return startExit, nil
+		}
+
+		if ctx.Err() != nil {
+			// Shutdown interrupted the attempt; its error is not a failure.
+			return nil, nil
 		}
 
 		s.logger.Error("component start failed",
@@ -661,6 +728,50 @@ func (s *Supervisor) startOne(ctx context.Context, mc *managedComponent) (<-chan
 			return nil, nil
 		}
 	}
+}
+
+// endAttempt stops a Start that timed out before ready(), and waits for it to
+// return so that two attempts never run side by side. A Start that ignores both
+// its context and Stop is given up on after stopTimeout.
+func (s *Supervisor) endAttempt(mc *managedComponent, startExit <-chan error) {
+	name := mc.component.Name()
+	s.metrics.ComponentStopped(name, s.doStop(mc))
+	timer := time.NewTimer(s.stopTimeout)
+	defer timer.Stop()
+	select {
+	case <-startExit:
+	case <-timer.C:
+		s.logger.Warn("timed-out Start is still running after Stop", "component", name)
+	}
+}
+
+// startFailed handles a component that will never start. The rest can
+// carry on without an auxiliary one, so that returns nil; for any other tier it
+// begins a failure-driven shutdown and returns err for Run to return.
+func (s *Supervisor) startFailed(mc *managedComponent, err error, cancel context.CancelCauseFunc) error {
+	name := mc.component.Name()
+	s.statuses[name].set(err)
+	if mc.tier == TierAuxiliary {
+		s.logger.Warn("auxiliary component did not start — continuing", "component", name, "error", err)
+		return nil
+	}
+	s.failing.Store(true)
+	cancel(err)
+	return err
+}
+
+// missingDependency returns an error, and fires OnFailed, if mc depends on an
+// auxiliary component that failed to start.
+func (s *Supervisor) missingDependency(mc *managedComponent, missing func(dep string) bool) error {
+	for _, dep := range mc.deps {
+		if missing(dep) {
+			name := mc.component.Name()
+			err := fmt.Errorf("component %q not started: dependency %q failed to start", name, dep)
+			s.hooks.fireFailed(name, err)
+			return err
+		}
+	}
+	return nil
 }
 
 // sleepCtx waits for d or until ctx is cancelled, reporting true if the full
@@ -772,7 +883,7 @@ func (s *Supervisor) manage(ctx context.Context, mc *managedComponent, cancel co
 
 		newExit, err := s.startOne(ctx, mc)
 		if err != nil {
-			s.hooks.fireFailed(name, err)
+			// startOne has already fired OnFailed.
 			return s.handlePermanentFailure(mc, err, cancel), true
 		}
 		if ctx.Err() != nil {
@@ -823,6 +934,12 @@ func (s *Supervisor) manage(ctx context.Context, mc *managedComponent, cancel co
 			hErr := hc.Health(hCtx)
 			hCancel()
 			duration := time.Since(t0)
+
+			if ctx.Err() != nil {
+				// Shutdown cut the probe short; its error says nothing about
+				// the component.
+				return nil
+			}
 
 			// Report every raw probe for observability, but only let the
 			// *confirmed* state (after threshold) drive status and restarts.

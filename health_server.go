@@ -86,14 +86,17 @@ type HealthServer struct {
 	reporter HealthReporter
 	liveness LivenessReporter // non-nil if reporter also implements LivenessReporter
 	addr     string
-	server   *http.Server
+	// newServer builds the server for one life: an http.Server cannot serve
+	// again after Shutdown.
+	newServer func() *http.Server
 
 	loggerMu  sync.RWMutex
 	logger    Logger
 	loggerSet bool // a logger was supplied via WithHealthLogger
 
-	mu    sync.RWMutex
-	alive bool
+	mu     sync.RWMutex
+	alive  bool
+	server *http.Server // the current life's server; nil before the first Start
 }
 
 // NewHealthServer creates a HealthServer. Pass a *Supervisor as the reporter.
@@ -127,11 +130,13 @@ func NewHealthServer(reporter HealthReporter, opts ...HealthServerOption) *Healt
 	mux.HandleFunc("/livez", hs.handleLivez)
 	mux.HandleFunc("/readyz", hs.handleReadyz)
 	mux.HandleFunc("/healthz", hs.handleReadyz)
-	hs.server = &http.Server{
-		Addr:         cfg.addr,
-		Handler:      mux,
-		ReadTimeout:  cfg.readTimeout,
-		WriteTimeout: cfg.writeTimeout,
+	hs.newServer = func() *http.Server {
+		return &http.Server{
+			Addr:         cfg.addr,
+			Handler:      mux,
+			ReadTimeout:  cfg.readTimeout,
+			WriteTimeout: cfg.writeTimeout,
+		}
 	}
 	return hs
 }
@@ -159,8 +164,18 @@ func (h *HealthServer) Name() string { return h.name }
 
 // Start implements Component. It binds the TCP port, calls ready() to signal
 // the supervisor, then serves until Stop is called.
-func (h *HealthServer) Start(_ context.Context, ready func()) error {
+func (h *HealthServer) Start(ctx context.Context, ready func()) error {
 	h.log().Info("health server starting", "addr", h.addr)
+
+	h.mu.Lock()
+	if ctx.Err() != nil {
+		// Stop may already have run and found no server to shut down.
+		h.mu.Unlock()
+		return nil
+	}
+	server := h.newServer()
+	h.server = server
+	h.mu.Unlock()
 
 	ln, err := net.Listen("tcp", h.addr)
 	if err != nil {
@@ -174,7 +189,7 @@ func (h *HealthServer) Start(_ context.Context, ready func()) error {
 	h.log().Info("health server listening", "addr", h.addr)
 	ready() // TCP port is bound — supervisor proceeds to next component
 
-	if err := h.server.Serve(ln); err != nil && err != http.ErrServerClosed {
+	if err := server.Serve(ln); err != nil && err != http.ErrServerClosed {
 		return err
 	}
 	return nil
@@ -183,9 +198,13 @@ func (h *HealthServer) Start(_ context.Context, ready func()) error {
 func (h *HealthServer) Stop(ctx context.Context) error {
 	h.mu.Lock()
 	h.alive = false
+	server := h.server
 	h.mu.Unlock()
 	h.log().Info("health server stopping")
-	return h.server.Shutdown(ctx)
+	if server == nil {
+		return nil
+	}
+	return server.Shutdown(ctx)
 }
 
 func (h *HealthServer) handleLivez(w http.ResponseWriter, _ *http.Request) {
